@@ -13,6 +13,10 @@ Editor mínimo con línea de tiempo y exportación passthrough.
 4. Incluye opción de idioma entre inglés y español, además de opción de modo oscuro o modo claro.
 5. Disponible botón para agregar códecs si se requiere.   
 
+## Advertencia Windows Defender
+
+Es posible que Windows Defender muestre una advertencia al abrir el .exe y se debe usar el botón para "Ejecutar de todas formas"
+
 ## Estructura
 
 ```
