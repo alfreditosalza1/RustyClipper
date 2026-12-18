@@ -29,6 +29,11 @@ pub struct Texts {
     pub empty_timeline: &'static str,
     pub missing_ffmpeg: &'static str,
     pub initial_ready: &'static str,
+    pub extra_codex: &'static str,
+    pub codecs_confirm_msg: &'static str,
+    pub accept: &'static str,
+    pub cancel: &'static str,
+    pub extracting_ffmpeg: &'static str,
     pub nothing_undo: &'static str,
     pub nothing_redo: &'static str,
     pub undone: &'static str,
@@ -57,6 +62,11 @@ impl Language {
                 empty_timeline: "Linea de tiempo vacia",
                 missing_ffmpeg: "FFmpeg no encontrado. Instálalo con: winget install Gyan.FFmpeg (luego cerrá y abrí una terminal nueva), o copiá ffmpeg.exe y ffprobe.exe junto a RustyClipper.exe (o en una subcarpeta bin\\ junto a él). Diagnóstico: `RustyClipper doctor`.",
                 initial_ready: "Listo. Agrega clips con el boton superior o arrastrando archivos a la ventana.",
+                extra_codex: "Códecs Extra",
+                codecs_confirm_msg: "Se va a descargar e instalar el paquete completo de códecs de FFmpeg (72 MB) para trabajar con más formatos de video. ¿Quiere hacerlo?",
+                accept: "Aceptar",
+                cancel: "Cancelar",
+                extracting_ffmpeg: "Extrayendo FFmpeg completo...",
                 nothing_undo: "Nada que deshacer.",
                 nothing_redo: "Nada que rehacer.",
                 undone: "Accion deshecha.",
@@ -81,6 +91,11 @@ impl Language {
                 empty_timeline: "Empty timeline",
                 missing_ffmpeg: "FFmpeg not found. Install it with: winget install Gyan.FFmpeg (then close and open a new terminal), or copy ffmpeg.exe and ffprobe.exe next to RustyClipper.exe (or in a bin\\ subfolder next to it). Diagnostics: `RustyClipper doctor`.",
                 initial_ready: "Ready. Add clips with the top button or by dragging files onto the window.",
+                extra_codex: "Extra Codecs",
+                codecs_confirm_msg: "The full FFmpeg codec pack (72 MB) will be downloaded and installed so you can work with more video formats. Do you want to continue?",
+                accept: "Accept",
+                cancel: "Cancel",
+                extracting_ffmpeg: "Extracting full FFmpeg...",
                 nothing_undo: "Nothing to undo.",
                 nothing_redo: "Nothing to redo.",
                 undone: "Action undone.",
@@ -219,6 +234,33 @@ mod tests {
         assert_eq!(removed(Language::En, 2), "2 clips removed.");
         assert_eq!(split_done(Language::En), "Clip split.");
         assert!(entry_marked(Language::En, "00:01:00.000").starts_with("Entry point marked at "));
+    }
+}
+
+pub fn downloading_ffmpeg(lang: Language, downloaded_mb: f64, total_mb: Option<f64>) -> String {
+    match (lang, total_mb) {
+        (Language::Es, Some(total)) => {
+            format!("Descargando FFmpeg completo... {downloaded_mb:.1} / {total:.0} MB")
+        }
+        (Language::Es, None) => format!("Descargando FFmpeg completo... {downloaded_mb:.1} MB"),
+        (Language::En, Some(total)) => {
+            format!("Downloading full FFmpeg... {downloaded_mb:.1} / {total:.0} MB")
+        }
+        (Language::En, None) => format!("Downloading full FFmpeg... {downloaded_mb:.1} MB"),
+    }
+}
+
+pub fn ffmpeg_downloaded(lang: Language, dir: &Path) -> String {
+    match lang {
+        Language::Es => format!("FFmpeg completo descargado en '{}'.", dir.display()),
+        Language::En => format!("Full FFmpeg downloaded to '{}'.", dir.display()),
+    }
+}
+
+pub fn ffmpeg_download_failed(lang: Language, error: &str) -> String {
+    match lang {
+        Language::Es => format!("No se pudo descargar FFmpeg completo: {error}."),
+        Language::En => format!("Could not download full FFmpeg: {error}."),
     }
 }
 

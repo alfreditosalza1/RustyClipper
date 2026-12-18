@@ -1,6 +1,6 @@
 use crate::export::{check_output_writable, ensure_not_same_input, export_passthrough_lang};
 use crate::i18n::{self, Language};
-use crate::probe::{ffmpeg_available, ffprobe_available};
+use crate::probe::{clear_tool_cache, ffmpeg_available, ffprobe_available, sin_ventana};
 use crate::project::Project;
 use crate::thumb::{extract_frame_image, FrameMode};
 use crate::timefmt::{format_bytes, format_hms, format_hms_short};
@@ -137,6 +137,249 @@ fn abrir_carpeta_contenedora(ruta: &Path) {
     }
 }
 
+/// Busca un archivo por nombre dentro de un árbol, prefiriendo rutas que
+/// contengan una carpeta `bin` (estructura típica de las builds de FFmpeg).
+fn find_file_recursive(dir: &Path, file_name: &str) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().map(|n| n == file_name).unwrap_or(false) {
+                found.push(p);
+            }
+        }
+    }
+    found.sort_by_key(|p| {
+        let in_bin = p
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .map(|n| n == "bin")
+            .unwrap_or(false);
+        (!in_bin, p.components().count())
+    });
+    found.into_iter().next()
+}
+
+/// ZIP con la build reducida de FFmpeg (ffmpeg+ffprobe) embebida en el
+/// ejecutable: un solo `.exe` que funciona sin instalar nada.
+const EMBEDDED_FFMPEG_ZIP: &[u8] = include_bytes!("../assets/ffmpeg-min.zip");
+
+/// Si no hay FFmpeg del sistema, extrae la build reducida embebida a
+/// `%LOCALAPPDATA%\RustyClipper\ffmpeg-min-<hash>\bin\` (solo la primera
+/// vez) y la deja como override del proceso vía variables RUSTYCLIPPER_*.
+/// La copia completa descargada con «Códecs Extra» tiene prioridad sobre
+/// esta (al terminar esa descarga se quitan estos overrides: ver
+/// poll_download).
+pub fn ensure_embedded_ffmpeg() {
+    if crate::probe::ffmpeg_path().is_some() && crate::probe::ffprobe_path().is_some() {
+        return;
+    }
+    // Hash FNV-1a del ZIP embebido: si cambia la build, cambia la carpeta.
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in EMBEDDED_FFMPEG_ZIP {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let base_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+        })
+        .map(|local| local.join("RustyClipper").join(format!("ffmpeg-min-{hash:016x}")));
+    let Some(base) = base_dir else {
+        return;
+    };
+    let bin = base.join("bin");
+    let ffmpeg_exe = bin.join("ffmpeg.exe");
+    let ffprobe_exe = bin.join("ffprobe.exe");
+    if !(ffmpeg_exe.is_file() && ffprobe_exe.is_file()) {
+        if std::fs::create_dir_all(&base).is_err() {
+            return;
+        }
+        let zip_tmp = base.with_extension(format!("zip-{}", std::process::id()));
+        if std::fs::write(&zip_tmp, EMBEDDED_FFMPEG_ZIP).is_err() {
+            return;
+        }
+        let mut tar = std::process::Command::new("tar.exe");
+        sin_ventana(&mut tar);
+        let ok = tar
+            .arg("-xf")
+            .arg(&zip_tmp)
+            .arg("-C")
+            .arg(&base)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = std::fs::remove_file(&zip_tmp);
+        if !ok || !(ffmpeg_exe.is_file() && ffprobe_exe.is_file()) {
+            return;
+        }
+    }
+    std::env::set_var("RUSTYCLIPPER_FFMPEG", &ffmpeg_exe);
+    std::env::set_var("RUSTYCLIPPER_FFPROBE", &ffprobe_exe);
+}
+
+/// Tamaño total a descargar (HEAD), para la barra de progreso. None si falla.
+fn remote_content_length(url: &str) -> Option<u64> {
+    let mut cmd = std::process::Command::new("curl.exe");
+    sin_ventana(&mut cmd);
+    let output = cmd.args(["-sIL", url]).output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .rev()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+}
+
+/// Carpeta destino de la FFmpeg completa: `bin\` junto al ejecutable si es
+/// escribible; si no, `%LOCALAPPDATA%\RustyClipper\bin\`.
+fn writable_bin_dir() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("bin"));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("RustyClipper").join("bin"));
+    }
+    for bin in candidates {
+        if std::fs::create_dir_all(&bin).is_ok() {
+            let probe_file = bin.join(".rustyclipper-write-test");
+            if std::fs::write(&probe_file, b"").is_ok() {
+                let _ = std::fs::remove_file(&probe_file);
+                return Some(bin);
+            }
+        }
+    }
+    None
+}
+
+/// Descarga la build completa de FFmpeg (Gyan), extrae ffmpeg/ffprobe y los
+/// deja en la carpeta destino. Corre en el hilo de descarga; reporta
+/// progreso por el canal. Devuelve la carpeta destino.
+fn download_full_ffmpeg(
+    lang: Language,
+    tx: &Sender<DownloadEvent>,
+) -> Result<PathBuf, String> {
+    // Gyan ya no publica la build full en ZIP: va en .7z (tar.exe lo abre).
+    const URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z";
+    let tmp_root = std::env::temp_dir().join(format!(
+        "rustyclipper-ffmpeg-dl-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).map_err(|e| format!("{e}"))?;
+    let zip_path = tmp_root.join("ffmpeg-full.7z");
+    let extract_dir = tmp_root.join("extract");
+    std::fs::create_dir_all(&extract_dir).map_err(|e| format!("{e}"))?;
+
+    let total = remote_content_length(URL);
+    let total_mb = total.map(|t| t as f64 / 1_048_576.0);
+
+    let mut curl = std::process::Command::new("curl.exe");
+    sin_ventana(&mut curl);
+    curl.args(["-L", "--fail", "--silent", "--show-error", "-o"])
+        .arg(&zip_path)
+        .arg(URL)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = curl
+        .spawn()
+        .map_err(|e| format!("no se pudo ejecutar curl.exe: {e}"))?;
+    let mut last_mb = -1i64;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                let size = std::fs::metadata(&zip_path).map(|m| m.len()).unwrap_or(0);
+                let mb = (size / 1_048_576) as i64;
+                if mb != last_mb {
+                    last_mb = mb;
+                    let frac = match total {
+                        Some(t) if t > 0 => (size as f32 / t as f32).min(0.99),
+                        _ => 0.0,
+                    };
+                    let _ = tx.send(DownloadEvent::Progress(
+                        frac,
+                        i18n::downloading_ffmpeg(lang, size as f64 / 1_048_576.0, total_mb),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => return Err(format!("curl: {e}")),
+        }
+    };
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        return Err(format!("curl termino con estado {status}"));
+    }
+
+    let _ = tx.send(DownloadEvent::Progress(
+        0.99,
+        lang.texts().extracting_ffmpeg.to_string(),
+    ));
+    let mut tar = std::process::Command::new("tar.exe");
+    sin_ventana(&mut tar);
+    let tar_status = tar
+        .arg("-xf")
+        .arg(&zip_path)
+        .arg("-C")
+        .arg(&extract_dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("no se pudo ejecutar tar.exe: {e}"))?;
+    if !tar_status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        return Err(format!("tar.exe termino con estado {tar_status}"));
+    }
+
+    let ffmpeg_src = find_file_recursive(&extract_dir, "ffmpeg.exe")
+        .ok_or_else(|| "no se encontro ffmpeg.exe en el ZIP descargado".to_string())?;
+    let ffprobe_src = find_file_recursive(&extract_dir, "ffprobe.exe")
+        .ok_or_else(|| "no se encontro ffprobe.exe en el ZIP descargado".to_string())?;
+    let bin_dir = writable_bin_dir().ok_or_else(|| {
+        "no hay carpeta escribible para instalar FFmpeg (junto al programa ni en LocalAppData)".to_string()
+    })?;
+    std::fs::copy(&ffmpeg_src, bin_dir.join("ffmpeg.exe"))
+        .map_err(|e| format!("no se pudo copiar ffmpeg.exe: {e}"))?;
+    std::fs::copy(&ffprobe_src, bin_dir.join("ffprobe.exe"))
+        .map_err(|e| format!("no se pudo copiar ffprobe.exe: {e}"))?;
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    Ok(bin_dir)
+}
+
+enum DownloadEvent {
+    Progress(f32, String),
+    Done(PathBuf),
+    Failed(String),
+}
+
+enum DownloadState {
+    Idle,
+    Running {
+        rx: Receiver<DownloadEvent>,
+        progress: f32,
+        message: String,
+    },
+}
+
 enum ExportState {
     Idle,
     Running {
@@ -176,6 +419,9 @@ pub struct EditorApp {
     /// Hover del frame anterior del botón Exportar (para sus colores).
     export_btn_hovered: bool,
     export_state: ExportState,
+    download_state: DownloadState,
+    /// Ventana de confirmación de «Códecs Extra» abierta (modal).
+    confirm_codecs_open: bool,
     preview: Option<egui::TextureHandle>,
     /// Textura que se está mostrando actualmente.
     preview_key: Option<PreviewKey>,
@@ -233,6 +479,8 @@ impl EditorApp {
             output_auto: true,
             export_btn_hovered: false,
             export_state: ExportState::Idle,
+            download_state: DownloadState::Idle,
+            confirm_codecs_open: false,
             preview: None,
             preview_key: None,
             demand_key: None,
@@ -725,6 +973,86 @@ impl EditorApp {
             abrir_carpeta_contenedora(&output);
         }
     }
+
+    /// Botón «Códecs Extra»: descarga la build completa de FFmpeg en segundo
+    /// plano y la deja donde el buscador la encuentra sin reiniciar.
+    fn start_ffmpeg_download(&mut self) {
+        if matches!(self.download_state, DownloadState::Running { .. }) {
+            return;
+        }
+        let lang = self.language;
+        let (tx, rx) = channel::<DownloadEvent>();
+        std::thread::spawn(move || {
+            let result = download_full_ffmpeg(lang, &tx);
+            match result {
+                Ok(dir) => {
+                    let _ = tx.send(DownloadEvent::Done(dir));
+                }
+                Err(e) => {
+                    let _ = tx.send(DownloadEvent::Failed(e));
+                }
+            }
+        });
+        self.download_state = DownloadState::Running {
+            rx,
+            progress: 0.0,
+            message: i18n::downloading_ffmpeg(lang, 0.0, None),
+        };
+        self.set_status(i18n::downloading_ffmpeg(lang, 0.0, None));
+    }
+
+    fn poll_download(&mut self) {
+        let mut finished: Option<DownloadEvent> = None;
+        {
+            if let DownloadState::Running {
+                rx,
+                progress,
+                message,
+            } = &mut self.download_state
+            {
+                loop {
+                    match rx.try_recv() {
+                        Ok(DownloadEvent::Progress(f, m)) => {
+                            *progress = f;
+                            *message = m;
+                        }
+                        Ok(done @ DownloadEvent::Done(_)) => {
+                            finished = Some(done);
+                            break;
+                        }
+                        Ok(failed @ DownloadEvent::Failed(_)) => {
+                            finished = Some(failed);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        if let Some(event) = finished {
+            self.download_state = DownloadState::Idle;
+            match event {
+                DownloadEvent::Done(dir) => {
+                    // La completa recién descargada manda sobre la reducida
+                    // embebida: quitar el override a la embebida y re-resolver.
+                    for var in ["RUSTYCLIPPER_FFMPEG", "RUSTYCLIPPER_FFPROBE"] {
+                        let is_embedded = std::env::var_os(var)
+                            .map(|v| v.to_string_lossy().contains("ffmpeg-min-"))
+                            .unwrap_or(false);
+                        if is_embedded {
+                            std::env::remove_var(var);
+                        }
+                    }
+                    clear_tool_cache();
+                    self.set_status(i18n::ffmpeg_downloaded(self.language, &dir));
+                }
+                DownloadEvent::Failed(e) => {
+                    self.set_status(i18n::ffmpeg_download_failed(self.language, &e));
+                }
+                DownloadEvent::Progress(_, _) => {}
+            }
+        }
+    }
 }
 
 impl eframe::App for EditorApp {
@@ -742,6 +1070,10 @@ impl eframe::App for EditorApp {
             ctx.request_repaint();
         }
 
+        // Con la confirmación de Códecs Extra abierta, los paneles de abajo
+        // se deshabilitan (efecto modal); la ventana de confirmación se
+        // dibuja al final del update, en una capa superior.
+
         // --- Archivos arrastrados a la ventana ---
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -750,7 +1082,7 @@ impl eframe::App for EditorApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && !self.confirm_codecs_open {
             self.add_files(dropped);
         }
 
@@ -769,8 +1101,8 @@ impl eframe::App for EditorApp {
             self.last_tick = Instant::now();
         }
 
-        // --- Atajos de teclado (no mientras se escribe) ---
-        if !ctx.wants_keyboard_input() {
+        // --- Atajos de teclado (no mientras se escribe ni con el modal abierto) ---
+        if !ctx.wants_keyboard_input() && !self.confirm_codecs_open {
             // Rehacer primero: Ctrl+Shift+Z también cumple la condición de Ctrl+Z.
             if ctx.input(|i| {
                 (i.modifiers.ctrl && i.key_pressed(egui::Key::Y))
@@ -792,6 +1124,7 @@ impl eframe::App for EditorApp {
         }
 
         self.poll_export();
+        self.poll_download();
         let export_running = matches!(self.export_state, ExportState::Running { .. });
         if export_running {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -803,6 +1136,9 @@ impl eframe::App for EditorApp {
 
         // --- Barra superior ---
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            if self.confirm_codecs_open {
+                ui.disable();
+            }
             // Fila horizontal común (sin wrap): los botones de idioma van
             // pegados al extremo derecho de la MISMA fila, sin bajar renglón.
             ui.horizontal(|ui| {
@@ -811,6 +1147,16 @@ impl eframe::App for EditorApp {
                 }
                 if ui.button(texts.remove_clip).clicked() {
                     self.remove_selected();
+                }
+                // «Códecs Extra»: descarga e instala la build completa de
+                // FFmpeg (queda en bin\ junto al programa o en LocalAppData).
+                let downloading = matches!(self.download_state, DownloadState::Running { .. });
+                if ui
+                    .add_enabled(!downloading, egui::Button::new(texts.extra_codex))
+                    .clicked()
+                {
+                    // Primero confirmación: la descarga arranca solo al aceptar.
+                    self.confirm_codecs_open = true;
                 }
                 let lang_btn = |label: &str, active: bool| {
                     if active {
@@ -858,6 +1204,9 @@ impl eframe::App for EditorApp {
 
         // --- Panel inferior: exportacion + estado ---
         egui::TopBottomPanel::bottom("export_panel").show(ctx, |ui| {
+            if self.confirm_codecs_open {
+                ui.disable();
+            }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.label(texts.output);
@@ -995,6 +1344,12 @@ impl eframe::App for EditorApp {
                     // Sin aviso fijo: abajo se ve la bitácora de actividad.
                 }
             }
+            if let DownloadState::Running {
+                progress, message, ..
+            } = &self.download_state
+            {
+                ui.add(egui::ProgressBar::new(*progress).text(message.as_str()));
+            }
             // Últimos 4 mensajes de actividad (el más reciente es el Estado).
             let log_len = self.log.len();
             for (i, msg) in self.log.iter().enumerate() {
@@ -1008,6 +1363,9 @@ impl eframe::App for EditorApp {
 
         // --- Area central ---
         egui::CentralPanel::default().show(ctx, |ui| {
+            if self.confirm_codecs_open {
+                ui.disable();
+            }
             // Vista previa
             let avail_w = ui.available_width();
             let preview_h = 300.0f32;
@@ -1274,6 +1632,36 @@ impl eframe::App for EditorApp {
                 }
             });
         });
+
+        // Ventana de confirmación de Códecs Extra (modal): la descarga
+        // arranca solo si el usuario toca Aceptar.
+        if self.confirm_codecs_open {
+            let mut accepted = false;
+            let mut cancelled = false;
+            egui::Window::new(texts.extra_codex)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    ui.label(texts.codecs_confirm_msg);
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(texts.accept).clicked() {
+                            accepted = true;
+                        }
+                        if ui.button(texts.cancel).clicked() {
+                            cancelled = true;
+                        }
+                    });
+                });
+            if accepted {
+                self.confirm_codecs_open = false;
+                self.start_ffmpeg_download();
+            } else if cancelled {
+                self.confirm_codecs_open = false;
+            }
+        }
     }
 }
 

@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rustyclipper::app::EditorApp;
+use rustyclipper::app::{ensure_embedded_ffmpeg, EditorApp};
 use rustyclipper::export::{check_output_writable, cut_single, ensure_not_same_input, export_passthrough};
 use rustyclipper::probe::{doctor_report, probe};
 use rustyclipper::project::Project;
@@ -118,6 +118,8 @@ fn main() -> Result<()> {
         adjuntar_consola_padre();
     }
     let cli = Cli::parse();
+    // Sin FFmpeg del sistema, usar la build reducida embebida en el .exe.
+    ensure_embedded_ffmpeg();
     match cli.command {
         None => {
             activar_dpi_por_monitor();

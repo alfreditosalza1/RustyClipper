@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 /// Información útil de un archivo de video, obtenida con `ffprobe`.
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +144,9 @@ fn tool_candidates(name: &str) -> Vec<PathBuf> {
                 }
             }
             push(local.join("Programs/ffmpeg/bin").join(&exe));
+            // Destino de la descarga «Códecs Extra» cuando el .exe está en
+            // una carpeta no escribible (ver start_ffmpeg_download en app.rs).
+            push(local.join("RustyClipper/bin").join(&exe));
         }
         if let Some(profile) = &profile {
             push(profile.join("scoop/apps/ffmpeg/current/bin").join(&exe));
@@ -290,17 +293,45 @@ pub fn doctor_report() -> String {
     report
 }
 
-static FFMPEG_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-static FFPROBE_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+static FFMPEG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static FFPROBE_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Ruta resuelta de ffmpeg (cacheada). None si no se encontró en ningún lado.
+/// Ruta resuelta de ffmpeg. Se cachea solo el éxito: si no se encontró, se
+/// reintenta en llamadas siguientes (así, tras descargar el FFmpeg completo
+/// con «Códecs Extra», se lo encuentra sin reiniciar el programa).
 pub fn ffmpeg_path() -> Option<PathBuf> {
-    FFMPEG_PATH.get_or_init(|| find_tool("ffmpeg")).clone()
+    cached_tool(&FFMPEG_PATH, "ffmpeg")
 }
 
-/// Ruta resuelta de ffprobe (cacheada). None si no se encontró en ningún lado.
+/// Ruta resuelta de ffprobe (misma política de caché que `ffmpeg_path`).
 pub fn ffprobe_path() -> Option<PathBuf> {
-    FFPROBE_PATH.get_or_init(|| find_tool("ffprobe")).clone()
+    cached_tool(&FFPROBE_PATH, "ffprobe")
+}
+
+/// Vacía la caché de rutas resueltas (tras descargar el FFmpeg completo
+/// con «Códecs Extra», la próxima búsqueda encuentra la copia nueva).
+pub fn clear_tool_cache() {
+    if let Ok(mut guard) = FFMPEG_PATH.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = FFPROBE_PATH.lock() {
+        *guard = None;
+    }
+}
+
+fn cached_tool(cache: &Mutex<Option<PathBuf>>, name: &str) -> Option<PathBuf> {
+    if let Ok(guard) = cache.lock() {
+        if let Some(p) = &*guard {
+            return Some(p.clone());
+        }
+    }
+    let found = find_tool(name);
+    if let Some(p) = &found {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(p.clone());
+        }
+    }
+    found
 }
 
 /// ¿`ffmpeg` está disponible (PATH, junto al exe o rutas conocidas)?
