@@ -24,6 +24,7 @@ Editor mínimo con línea de tiempo y exportación passthrough.
    **Quitar** para descartar los tramos que no van.
 3. **Exportar**: usar botón «Exportar». El resultado es solo usando passthrough, sin re-encodear. Corre en segundo
    plano con barra de progreso.
+4. Incluye opción de idioma entre inglés y español, además de opción de modo oscuro o modo claro.   
 
 ## Estructura
 
