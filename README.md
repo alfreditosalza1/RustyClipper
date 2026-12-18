@@ -15,7 +15,7 @@ Editor mínimo con línea de tiempo y exportación passthrough.
 
 ## Advertencia Windows Defender
 
-Es posible que Windows Defender muestre una advertencia al abrir el .exe y se debe usar el botón para "Ejecutar de todas formas"
+Es posible que Windows Defender muestre una advertencia al abrir el .exe y se debe usar el botón "Ejecutar de todas formas" para usar el programa.
 
 ## Estructura
 
